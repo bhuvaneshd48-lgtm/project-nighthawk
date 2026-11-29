@@ -124,7 +124,7 @@ export const IntegrityMonitor: React.FC<IntegrityMonitorProps> = ({
   matched,
   canDownload = false,
   filename = null,
-  apiBase = 'http://localhost:8080',
+  apiBase = '',
   refreshKey = 0,
   reconstructionMs,
   healingMs,

@@ -32,7 +32,7 @@ const STATUS_STYLE = {
 export const NodeDrawer: React.FC<NodeDrawerProps> = ({
   node,
   shard,
-  apiBase = 'http://localhost:8080',
+  apiBase = '',
   refreshTrigger = 0,
   onClose,
   onKillNode,
