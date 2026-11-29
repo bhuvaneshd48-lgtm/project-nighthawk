@@ -3,7 +3,8 @@
   "services": {
     "gateway": {
       "root": "crates/gateway",
-      "runtime": "rust"
+      "runtime": "rust",
+      "entrypoint": "src/main.rs"
     },
     "war-room-ui": {
       "root": "war-room-ui",
