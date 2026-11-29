@@ -7,7 +7,7 @@ COPY war-room-ui/ ./
 RUN npm run build
 
 # Stage 2: Build Rust Axum Gateway
-FROM rust:1.83-slim AS rust-builder
+FROM rust:slim-bookworm AS rust-builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY shared ./shared
