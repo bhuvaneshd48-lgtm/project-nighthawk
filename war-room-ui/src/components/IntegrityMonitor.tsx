@@ -1,31 +1,170 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, ShieldAlert, CheckCircle2, AlertTriangle, RefreshCw, Film, Image as ImageIcon, FileCheck } from 'lucide-react';
+import {
+  ShieldCheck,
+  ShieldAlert,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
+  Film,
+  Image as ImageIcon,
+  FileCheck,
+  Download,
+  Layers,
+} from 'lucide-react';
+
+interface LostByteRange {
+  shard_id: number;
+  node_id: number;
+  start_byte: number;
+  end_byte: number;
+  reason: string;
+}
+
+interface FileStagesResponse {
+  filename: string;
+  is_text: boolean;
+  original_size: number;
+  original_blake3: string;
+  original_text_preview: string;
+  original_hex_preview: string;
+  surviving_data_shards: number;
+  surviving_parity_shards: number;
+  missing_bytes: number;
+  missing_pct: number;
+  degraded_blake3: string;
+  degraded_hash_matched: boolean;
+  degraded_text_preview: string;
+  degraded_hex_preview: string;
+  lost_byte_ranges: LostByteRange[];
+  reconstructed_available: boolean;
+  reconstructed_size: number | null;
+  reconstructed_blake3: string | null;
+  reconstructed_text_preview: string | null;
+  reconstructed_hex_preview: string | null;
+  matched: boolean;
+}
 
 interface IntegrityMonitorProps {
+  hasManifest?: boolean;
   originalHash: string | null;
   reconstructedHash: string | null;
   matched: boolean | null;
   canDownload?: boolean;
   filename?: string | null;
   apiBase?: string;
+  refreshKey?: number;
   reconstructionMs: number;
   healingMs: number;
   rejectedShardAlert: string | null;
+  onDownload?: () => void;
 }
 
+const renderDegradedTextWithMarkers = (text: string) => {
+  const parts = text.split(/(\[██ SHARD D\d+ [^\]]+ ██\])/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('[██ SHARD D')) {
+      const isCorrupt = part.includes('CORRUPTED');
+      return (
+        <span
+          key={idx}
+          className={`inline-block my-0.5 px-1.5 py-0.5 rounded font-semibold ${
+            isCorrupt
+              ? 'bg-[#FBF2E8] text-[#C8853A] border border-[#E8C89A]'
+              : 'bg-[#FAEAEA] text-[#B5363A] border border-[#E8AAAC]'
+          }`}
+        >
+          {part}
+        </span>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+};
+
+const renderShardedHex = (hex: string) => {
+  const blocks = hex.split(/\n\n+/);
+  return blocks.map((block, idx) => {
+    const lines = block.split('\n');
+    const header = lines[0] || '';
+    const body = lines.slice(1).join('\n');
+    const isLost = header.includes('· LOST]');
+    const isCorrupt = header.includes('· CORRUPT]');
+    const isTag = header.startsWith('[D');
+
+    if (!isTag) {
+      return (
+        <div key={idx} className="mb-1.5">
+          {block}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={idx}
+        className={`mb-2 rounded-md p-1.5 border ${
+          isLost
+            ? 'bg-[#FAEAEA]/80 border-[#E8AAAC] text-[#B5363A]'
+            : isCorrupt
+            ? 'bg-[#FBF2E8]/80 border-[#E8C89A] text-[#C8853A]'
+            : 'bg-[#FFFFFF]/70 border-[#E8E4DC] text-[#1A1A1A]'
+        }`}
+      >
+        <div className="text-[10px] font-semibold mb-0.5">{header}</div>
+        <div className="whitespace-pre-wrap break-all">{body}</div>
+      </div>
+    );
+  });
+};
+
 export const IntegrityMonitor: React.FC<IntegrityMonitorProps> = ({
+  hasManifest = false,
   originalHash,
   reconstructedHash,
   matched,
   canDownload = false,
   filename = null,
   apiBase = 'http://localhost:8080',
+  refreshKey = 0,
   reconstructionMs,
   healingMs,
   rejectedShardAlert,
+  onDownload,
 }) => {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewSize, setPreviewSize] = useState<number>(0);
+  const [stages, setStages] = useState<FileStagesResponse | null>(null);
+  const [xrayMode, setXrayMode] = useState<'text' | 'hex'>('text');
+
+  useEffect(() => {
+    let active = true;
+    if (!hasManifest && !originalHash) {
+      setStages(null);
+      return;
+    }
+
+    const fetchStages = async () => {
+      try {
+        const res = await fetch(`${apiBase}/api/file/stages`);
+        if (!res.ok || !active) {
+          if (res.status === 404 && active) setStages(null);
+          return;
+        }
+        const data: FileStagesResponse = await res.json();
+        if (active) {
+          setStages(data);
+          setXrayMode((prev) => (data.is_text ? prev : 'hex'));
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+
+    fetchStages();
+    return () => {
+      active = false;
+    };
+  }, [hasManifest, originalHash, reconstructedHash, matched, refreshKey, apiBase]);
 
   useEffect(() => {
     let active = true;
@@ -72,7 +211,7 @@ export const IntegrityMonitor: React.FC<IntegrityMonitorProps> = ({
     lowerName.endsWith('.svg');
 
   return (
-    <div className="editorial-card rounded-2xl p-6 space-y-4 reveal-on-scroll">
+    <div className="editorial-card rounded-2xl p-6 space-y-5 reveal-on-scroll">
       <div className="flex items-center justify-between border-b border-[#E8E4DC] pb-3">
         <span className="font-semibold text-sm text-[#1A1A1A] flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-[#4D8FB8]" />
@@ -127,6 +266,175 @@ export const IntegrityMonitor: React.FC<IntegrityMonitorProps> = ({
           <div>
             <div className="font-semibold">Security Audit: Corrupted Shard Rejected</div>
             <div className="font-mono-tech text-[11px] mt-0.5 text-[#2D2D2D]">{rejectedShardAlert}</div>
+          </div>
+        </div>
+      )}
+
+      {/* LIVE DATA X-RAY: BEFORE -> CHAOS -> RESTORED */}
+      {stages && (
+        <div className="bg-[#FAF7F2] border border-[#E8E4DC] rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E8E4DC] pb-2.5">
+            <div>
+              <div className="text-xs font-semibold text-[#1A1A1A] flex items-center gap-1.5">
+                <Layers className="w-4 h-4 text-[#4D8FB8]" />
+                LIVE DATA X-RAY: BEFORE &rarr; CHAOS &rarr; RESTORED
+              </div>
+              <div className="text-[11px] text-[#6B6B6B] font-mono-tech">
+                {stages.filename} &middot; {stages.original_size.toLocaleString()} bytes
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 bg-[#F5F0E8] p-1 rounded-lg border border-[#E8E4DC] text-[11px] font-mono-tech">
+              <button
+                type="button"
+                onClick={() => setXrayMode('text')}
+                className={`px-2.5 py-1 rounded-md transition-all ${
+                  xrayMode === 'text'
+                    ? 'bg-[#1A1A1A] text-[#FAF7F2]'
+                    : 'text-[#6B6B6B] hover:text-[#1A1A1A]'
+                }`}
+              >
+                Text View
+              </button>
+              <button
+                type="button"
+                onClick={() => setXrayMode('hex')}
+                className={`px-2.5 py-1 rounded-md transition-all ${
+                  xrayMode === 'hex'
+                    ? 'bg-[#1A1A1A] text-[#FAF7F2]'
+                    : 'text-[#6B6B6B] hover:text-[#1A1A1A]'
+                }`}
+              >
+                Hex Bytes
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-3">
+            {/* Column 1: ORIGINAL PAYLOAD */}
+            <div className="bg-[#FFFFFF] border border-[#B4CDB6] rounded-xl p-3 flex flex-col justify-between space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono-tech uppercase tracking-wider font-semibold text-[#7A9E7E]">
+                  1. Original Payload
+                </span>
+                <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#EAF2EA] text-[#7A9E7E] border border-[#B4CDB6]">
+                  100% Intact
+                </span>
+              </div>
+
+              <div className="h-40 overflow-auto rounded-lg bg-[#F5F0E8] border border-[#E8E4DC] p-2.5 text-[11px] font-mono-tech text-[#1A1A1A] whitespace-pre-wrap break-all leading-relaxed">
+                {xrayMode === 'text'
+                  ? stages.original_text_preview || '(Empty preview)'
+                  : renderShardedHex(stages.original_hex_preview || '(Empty hex)')}
+              </div>
+
+              <div className="text-[10px] font-mono-tech text-[#6B6B6B] truncate" title={stages.original_blake3}>
+                BLAKE3: <span className="text-[#7A9E7E] font-semibold">{stages.original_blake3.slice(0, 16)}&hellip;</span>
+              </div>
+            </div>
+
+            {/* Column 2: DEGRADED MESH STATE (WITHOUT PARITY) */}
+            <div
+              className="bg-[#FFFFFF] rounded-xl p-3 flex flex-col justify-between space-y-2 border"
+              style={{
+                borderColor: stages.missing_bytes > 0 ? '#E8AAAC' : '#E8E4DC',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="text-[10px] font-mono-tech uppercase tracking-wider font-semibold"
+                  style={{ color: stages.missing_bytes > 0 ? '#B5363A' : '#4D8FB8' }}
+                >
+                  2. Degraded Mesh (No Parity)
+                </span>
+                {stages.degraded_hash_matched ? (
+                  <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#EAF2EA] text-[#7A9E7E] border border-[#B4CDB6]">
+                    0% Lost
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#FAEAEA] text-[#B5363A] border border-[#E8AAAC]">
+                    HASH MISMATCH &middot; {stages.missing_pct.toFixed(1)}% LOST
+                  </span>
+                )}
+              </div>
+
+              <div className="h-40 overflow-auto rounded-lg bg-[#F5F0E8] border border-[#E8E4DC] p-2.5 text-[11px] font-mono-tech text-[#1A1A1A] whitespace-pre-wrap break-all leading-relaxed">
+                {xrayMode === 'text'
+                  ? renderDegradedTextWithMarkers(stages.degraded_text_preview)
+                  : renderShardedHex(stages.degraded_hex_preview)}
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] font-mono-tech">
+                <span className="text-[#6B6B6B]">
+                  D:{stages.surviving_data_shards}/8 &middot; P:{stages.surviving_parity_shards}/4
+                </span>
+                <span
+                  className="truncate"
+                  style={{ color: stages.degraded_hash_matched ? '#7A9E7E' : '#B5363A' }}
+                  title={stages.degraded_blake3}
+                >
+                  {stages.degraded_blake3.slice(0, 14)}&hellip;
+                </span>
+              </div>
+            </div>
+
+            {/* Column 3: RS(8,4) RESTORED OUTPUT */}
+            <div
+              className="bg-[#FFFFFF] rounded-xl p-3 flex flex-col justify-between space-y-2 border"
+              style={{
+                borderColor: stages.reconstructed_available
+                  ? stages.matched
+                    ? '#B4CDB6'
+                    : '#E8AAAC'
+                  : '#E8E4DC',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono-tech uppercase tracking-wider font-semibold text-[#4D8FB8]">
+                  3. RS(8,4) Restored Output
+                </span>
+                {stages.reconstructed_available ? (
+                  stages.matched ? (
+                    <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#EAF2EA] text-[#7A9E7E] border border-[#B4CDB6]">
+                      INTEGRITY VERIFIED
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#FAEAEA] text-[#B5363A] border border-[#E8AAAC]">
+                      MISMATCH
+                    </span>
+                  )
+                ) : (
+                  <span className="text-[10px] font-mono-tech px-2 py-0.5 rounded-full bg-[#F5F0E8] text-[#6B6B6B] border border-[#E8E4DC]">
+                    Awaiting Reconstruct
+                  </span>
+                )}
+              </div>
+
+              <div className="h-40 overflow-auto rounded-lg bg-[#F5F0E8] border border-[#E8E4DC] p-2.5 text-[11px] font-mono-tech text-[#1A1A1A] whitespace-pre-wrap break-all leading-relaxed">
+                {stages.reconstructed_available
+                  ? xrayMode === 'text'
+                    ? stages.reconstructed_text_preview || '(Empty)'
+                    : renderShardedHex(stages.reconstructed_hex_preview || '(Empty)')
+                  : 'Click "Reconstruct File" to recover missing bytes using GF(2^8) parity shards and verify Blake3 hash.'}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[10px] font-mono-tech">
+                <span className="text-[#6B6B6B] truncate" title={stages.reconstructed_blake3 || ''}>
+                  {stages.reconstructed_blake3
+                    ? `BLAKE3: ${stages.reconstructed_blake3.slice(0, 14)}…`
+                    : 'BLAKE3: —'}
+                </span>
+                {canDownload && onDownload && (
+                  <button
+                    type="button"
+                    onClick={onDownload}
+                    className="px-2 py-1 rounded-md bg-[#7A9E7E] hover:bg-[#6A8E6E] text-white font-sans font-medium flex items-center gap-1 shrink-0 transition-all"
+                  >
+                    <Download className="w-3 h-3" /> Download Restored File
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

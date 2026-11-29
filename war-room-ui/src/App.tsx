@@ -25,8 +25,13 @@ import {
   playHealChime,
 } from './utils/soundEngine';
 
-const API_BASE = 'http://localhost:8080';
-const WS_URL = 'ws://localhost:8080/ws/telemetry';
+const IS_GATEWAY_ORIGIN =
+  typeof window !== 'undefined' && window.location.port !== '5173';
+const API_BASE = IS_GATEWAY_ORIGIN ? '' : 'http://localhost:8080';
+const WS_URL =
+  typeof window !== 'undefined' && IS_GATEWAY_ORIGIN
+    ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/telemetry`
+    : 'ws://localhost:8080/ws/telemetry';
 
 const NODE_STATUS_UI = {
   Online: { hex: '#7A9E7E', bg: '#EAF2EA', border: '#B4CDB6', label: 'Healthy' },
@@ -426,8 +431,14 @@ export const App: React.FC = () => {
     setIsProcessing(true);
     playTactileClick();
     try {
-      await fetch(`${API_BASE}/api/reconstruct`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/api/reconstruct`, { method: 'POST' });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({ error: 'Reconstruction failed' }));
+        showToast(errBody.error || 'Reconstruction failed', '#B5363A');
+        return;
+      }
       await fetchState();
+      setInspectRefreshKey((k) => k + 1);
       playHealChime(3, weatherEnabled);
       showToast('RS(8,4) GF(2⁸) reconstruction & Blake3 check complete.', '#4D8FB8');
     } catch (e) {
@@ -446,7 +457,12 @@ export const App: React.FC = () => {
       .filter((idx) => idx !== -1);
 
     try {
-      await fetch(`${API_BASE}/api/heal`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/api/heal`, { method: 'POST' });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({ error: 'Self-healing failed' }));
+        showToast(errBody.error || 'Self-healing failed', '#B5363A');
+        return;
+      }
       setHealingTrigger((prev) => ({
         key: prev.key + 1,
         targetIndices: affectedIndices.length ? affectedIndices : [0, 1, 2, 3],
@@ -1090,17 +1106,20 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Modular IntegrityMonitor with In-Browser Media Preview */}
+                {/* Modular IntegrityMonitor with Live 3-Stage X-Ray & Media Preview */}
                 <IntegrityMonitor
+                  hasManifest={Boolean(state.manifest)}
                   originalHash={state.manifest?.original_blake3 || null}
                   reconstructedHash={state.reconstructed_blake3}
                   matched={state.integrity_verified}
                   canDownload={state.can_download}
                   filename={state.manifest?.filename || null}
                   apiBase={API_BASE}
+                  refreshKey={inspectRefreshKey}
                   reconstructionMs={lastRecoveryMs}
                   healingMs={state.benchmarks[state.benchmarks.length - 1]?.healing_ms || 0}
                   rejectedShardAlert={rejectedShardAlert}
+                  onDownload={handleDownload}
                 />
               </div>
             </div>

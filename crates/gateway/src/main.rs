@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
 };
 use chaos_crypto::{
-    compute_merkle_root, export_benchmarks_csv, hash_bytes, verify_shard,
+    compute_merkle_root, export_benchmarks_csv, format_hex_preview, hash_bytes, verify_shard,
 };
 use core_codec::{encode_rs84, reconstruct_and_regenerate, DATA_SHARDS, TOTAL_SHARDS};
 use mesh_node::{MeshManager, NodeInspectResponse, TOTAL_NODES};
@@ -19,13 +19,131 @@ use shared::{
     SystemSnapshot, TelemetryEvent,
 };
 use std::{
-    path::PathBuf,
+    path::{Path as StdPath, PathBuf},
     sync::Arc,
     time::Instant,
 };
 use tokio::sync::{broadcast, RwLock};
-use tower_http::cors::CorsLayer;
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+};
 use uuid::Uuid;
+
+struct ApiError {
+    status: StatusCode,
+    error: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(serde_json::json!({ "error": self.error }))).into_response()
+    }
+}
+
+fn vault_dir(data_dir: &StdPath) -> PathBuf {
+    data_dir.join("vault")
+}
+
+async fn save_vault_manifest(data_dir: &StdPath, manifest: &FileManifest) -> Result<(), String> {
+    let dir = vault_dir(data_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Failed to create vault dir: {}", e))?;
+    let json = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
+    tokio::fs::write(dir.join("manifest.json"), json)
+        .await
+        .map_err(|e| format!("Failed to write vault manifest: {}", e))
+}
+
+async fn save_vault_bytes(data_dir: &StdPath, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    let dir = vault_dir(data_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Failed to create vault dir: {}", e))?;
+    tokio::fs::write(dir.join(filename), bytes)
+        .await
+        .map_err(|e| format!("Failed to write vault {}: {}", filename, e))
+}
+
+async fn remove_vault_file(data_dir: &StdPath, filename: &str) {
+    let path = vault_dir(data_dir).join(filename);
+    let _ = tokio::fs::remove_file(path).await;
+}
+
+async fn wipe_vault(data_dir: &StdPath) {
+    let dir = vault_dir(data_dir);
+    if dir.exists() {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+}
+
+struct LoadedVault {
+    manifest: Option<FileManifest>,
+    original_bytes: Option<Vec<u8>>,
+    reconstructed_bytes: Option<Vec<u8>>,
+    reconstructed_blake3: Option<String>,
+    integrity_verified: Option<bool>,
+    cached_shards: Vec<Option<Vec<u8>>>,
+}
+
+async fn load_vault_on_startup(data_dir: &StdPath, mesh: &MeshManager) -> LoadedVault {
+    let dir = vault_dir(data_dir);
+    let manifest_path = dir.join("manifest.json");
+    let manifest = match tokio::fs::read(&manifest_path).await {
+        Ok(bytes) => serde_json::from_slice::<FileManifest>(&bytes).ok(),
+        Err(_) => None,
+    };
+
+    let original_bytes = tokio::fs::read(dir.join("original.bin")).await.ok();
+    let reconstructed_bytes = tokio::fs::read(dir.join("reconstructed.bin")).await.ok();
+
+    let (reconstructed_blake3, integrity_verified) = match (&manifest, &reconstructed_bytes) {
+        (Some(m), Some(bytes)) => {
+            let h = hash_bytes(bytes);
+            let ok = h == m.original_blake3;
+            (Some(h), Some(ok))
+        }
+        _ => (None, None),
+    };
+
+    let mut cached_shards = vec![None; TOTAL_SHARDS];
+    if let Some(ref m) = manifest {
+        let zero_imp = NetworkImpairment::default();
+        for i in 0..TOTAL_SHARDS {
+            let node_id = i + 1;
+            if let Ok((bytes, _)) = mesh.read_shard(node_id, i, &zero_imp).await {
+                if i < m.shards.len() {
+                    let (matches, _) = verify_shard(&bytes, &m.shards[i].blake3_hash);
+                    if matches {
+                        cached_shards[i] = Some(bytes);
+                    } else {
+                        let _ = mesh.mark_node_degraded(node_id).await;
+                    }
+                }
+            }
+        }
+    }
+
+    LoadedVault {
+        manifest,
+        original_bytes,
+        reconstructed_bytes,
+        reconstructed_blake3,
+        integrity_verified,
+        cached_shards,
+    }
+}
 
 fn get_iso_timestamp() -> String {
     let now = std::time::SystemTime::now();
@@ -34,8 +152,10 @@ fn get_iso_timestamp() -> String {
 }
 
 pub struct GatewayState {
+    pub data_dir: PathBuf,
     pub mesh: MeshManager,
     pub manifest: Option<FileManifest>,
+    pub original_bytes: Option<Vec<u8>>,
     pub impairment: NetworkImpairment,
     pub benchmarks: Vec<BenchmarkRun>,
     pub reconstructed_bytes: Option<Vec<u8>>,
@@ -138,6 +258,40 @@ pub struct RouletteResponse {
     pub redundancy_level: String,
 }
 
+#[derive(Serialize)]
+pub struct LostByteRange {
+    pub shard_id: usize,
+    pub node_id: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct FileStagesResponse {
+    pub filename: String,
+    pub is_text: bool,
+    pub original_size: usize,
+    pub original_blake3: String,
+    pub original_text_preview: String,
+    pub original_hex_preview: String,
+    pub surviving_data_shards: usize,
+    pub surviving_parity_shards: usize,
+    pub missing_bytes: usize,
+    pub missing_pct: f64,
+    pub degraded_blake3: String,
+    pub degraded_hash_matched: bool,
+    pub degraded_text_preview: String,
+    pub degraded_hex_preview: String,
+    pub lost_byte_ranges: Vec<LostByteRange>,
+    pub reconstructed_available: bool,
+    pub reconstructed_size: Option<usize>,
+    pub reconstructed_blake3: Option<String>,
+    pub reconstructed_text_preview: Option<String>,
+    pub reconstructed_hex_preview: Option<String>,
+    pub matched: bool,
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -147,30 +301,38 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from("./data"));
 
     let mesh = MeshManager::new(&data_dir);
+    let loaded = load_vault_on_startup(&data_dir, &mesh).await;
     let (tx, _rx) = broadcast::channel::<TelemetryEvent>(512);
 
     let state = AppState {
         inner: Arc::new(RwLock::new(GatewayState {
+            data_dir: data_dir.clone(),
             mesh,
-            manifest: None,
+            manifest: loaded.manifest,
+            original_bytes: loaded.original_bytes,
             impairment: NetworkImpairment::default(),
             benchmarks: Vec::new(),
-            reconstructed_bytes: None,
-            reconstructed_blake3: None,
-            integrity_verified: None,
+            reconstructed_bytes: loaded.reconstructed_bytes,
+            reconstructed_blake3: loaded.reconstructed_blake3,
+            integrity_verified: loaded.integrity_verified,
             last_encode_ms: 0,
             last_reconstruction_ms: 0,
             last_healing_ms: 0,
-            cached_shards: vec![None; TOTAL_SHARDS],
+            cached_shards: loaded.cached_shards,
         })),
         tx,
     };
 
     let cors = CorsLayer::permissive();
+    let ui_dist = std::env::var("NIGHTHAWK_UI_DIST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("war-room-ui/dist"));
+    let serve_dir = ServeDir::new(&ui_dist).fallback(ServeFile::new(ui_dist.join("index.html")));
 
     let app = Router::new()
         .route("/api/state", get(handle_get_state))
         .route("/api/upload", post(handle_upload))
+        .route("/api/file/stages", get(handle_file_stages))
         .route("/api/nodes/{id}/health", get(handle_node_health))
         .route("/api/nodes/{id}/revive", post(handle_node_revive))
         .route("/api/node/{node_id}/inspect", get(handle_node_inspect))
@@ -184,6 +346,7 @@ async fn main() {
         .route("/api/benchmarks/export", get(handle_benchmarks_export))
         .route("/api/system/reset", post(handle_system_reset))
         .route("/ws/telemetry", get(handle_ws_telemetry))
+        .fallback_service(serve_dir)
         .layer(cors)
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .with_state(state);
@@ -246,7 +409,7 @@ async fn handle_get_state(State(app): State<AppState>) -> Json<SystemSnapshot> {
 async fn handle_upload(
     State(app): State<AppState>,
     mut multipart: Multipart,
-) -> Result<Json<FileManifest>, (StatusCode, String)> {
+) -> Result<Json<FileManifest>, ApiError> {
     let mut file_name = "payload.bin".to_string();
     let mut file_bytes = Vec::new();
 
@@ -263,14 +426,17 @@ async fn handle_upload(
     }
 
     if file_bytes.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "File payload is empty".to_string()));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "File payload is empty",
+        ));
     }
 
     let start = Instant::now();
     let original_blake3 = hash_bytes(&file_bytes);
 
     let (shards, shard_len) = encode_rs84(&file_bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("RS(8,4) encode error: {}", e)))?;
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("RS(8,4) encode error: {}", e)))?;
 
     let mut shard_hashes = Vec::with_capacity(TOTAL_SHARDS);
     let mut shard_metas = Vec::with_capacity(TOTAL_SHARDS);
@@ -306,9 +472,9 @@ async fn handle_upload(
         shards: shard_metas.clone(),
     };
 
-    let impairment = {
+    let (data_dir, impairment) = {
         let s = app.inner.read().await;
-        s.impairment.clone()
+        (s.data_dir.clone(), s.impairment.clone())
     };
 
     // Write all 12 shards to their respective nodes
@@ -322,7 +488,7 @@ async fn handle_upload(
             .write_shard(node_id, i, shard, &impairment)
             .await
             .map_err(|e| {
-                (
+                ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed writing shard {} to node {}: {}", i, node_id, e),
                 )
@@ -342,6 +508,14 @@ async fn handle_upload(
             decoded: droplet.decoded,
         });
     }
+
+    save_vault_manifest(&data_dir, &manifest)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    save_vault_bytes(&data_dir, "original.bin", &file_bytes)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    remove_vault_file(&data_dir, "reconstructed.bin").await;
 
     app.broadcast(TelemetryEvent::FileEncoded {
         manifest: manifest.clone(),
@@ -365,6 +539,7 @@ async fn handle_upload(
     {
         let mut state = app.inner.write().await;
         state.manifest = Some(manifest.clone());
+        state.original_bytes = Some(file_bytes);
         state.last_encode_ms = encode_ms;
         state.reconstructed_bytes = None;
         state.reconstructed_blake3 = None;
@@ -375,10 +550,242 @@ async fn handle_upload(
     Ok(Json(manifest))
 }
 
+fn is_textual_payload(filename: &str, bytes: &[u8]) -> bool {
+    let lower = filename.to_lowercase();
+    let text_exts = [
+        ".txt", ".json", ".csv", ".md", ".rs", ".ts", ".tsx", ".js", ".jsx",
+        ".py", ".html", ".css", ".xml", ".yaml", ".yml", ".toml", ".log", ".sql",
+    ];
+    if text_exts.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    let sample = &bytes[..bytes.len().min(512)];
+    if sample.is_empty() {
+        return false;
+    }
+    std::str::from_utf8(sample).is_ok()
+        && sample
+            .iter()
+            .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
+fn render_text_preview(bytes: &[u8], is_text: bool) -> String {
+    let slice = &bytes[..bytes.len().min(2048)];
+    if is_text {
+        String::from_utf8_lossy(slice).into_owned()
+    } else {
+        slice
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect()
+    }
+}
+
+fn format_sharded_hex_from_bytes(bytes: &[u8], shard_len: usize, label: &str) -> String {
+    if bytes.is_empty() || shard_len == 0 {
+        return format_hex_preview(bytes, 512);
+    }
+    let mut out = String::new();
+    for i in 0..DATA_SHARDS {
+        let start = (i * shard_len).min(bytes.len());
+        let end = ((i + 1) * shard_len).min(bytes.len());
+        if start >= end {
+            break;
+        }
+        let sample = &bytes[start..end.min(start + 32)];
+        out.push_str(&format!("[D{} · N{:02} · {}]\n", i, i + 1, label));
+        out.push_str(&format_hex_preview(sample, 32));
+        out.push_str("\n\n");
+    }
+    out.trim_end().to_string()
+}
+
+async fn handle_file_stages(
+    State(app): State<AppState>,
+) -> Result<Json<FileStagesResponse>, ApiError> {
+    let (manifest, original_bytes, reconstructed_bytes, reconstructed_blake3, matched, mesh) = {
+        let state = app.inner.read().await;
+        let manifest = state
+            .manifest
+            .clone()
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "No active file uploaded"))?;
+        (
+            manifest,
+            state.original_bytes.clone(),
+            state.reconstructed_bytes.clone(),
+            state.reconstructed_blake3.clone(),
+            state.integrity_verified.unwrap_or(false),
+            state.mesh.clone(),
+        )
+    };
+
+    let shard_len = manifest.shards.first().map(|s| s.size_bytes).unwrap_or(0);
+    let orig_slice_owned = original_bytes.unwrap_or_default();
+    let is_text = is_textual_payload(&manifest.filename, &orig_slice_owned);
+    let original_text_preview = render_text_preview(&orig_slice_owned, is_text);
+    let original_hex_preview = format_sharded_hex_from_bytes(&orig_slice_owned, shard_len, "INTACT");
+
+    let zero_imp = NetworkImpairment::default();
+
+    let mut degraded_raw_bytes = Vec::with_capacity(manifest.original_size);
+    let mut degraded_text_preview = String::new();
+    let mut degraded_hex_preview = String::new();
+    let mut lost_byte_ranges = Vec::new();
+    let mut surviving_data_shards = 0usize;
+    let mut surviving_parity_shards = 0usize;
+    let mut missing_bytes = 0usize;
+
+    for i in 0..DATA_SHARDS {
+        let node_id = i + 1;
+        let start_byte = (i * shard_len).min(manifest.original_size);
+        let end_byte = ((i + 1) * shard_len).min(manifest.original_size);
+        let expected_len = end_byte.saturating_sub(start_byte);
+
+        let shard_outcome: Result<Vec<u8>, &'static str> =
+            match mesh.read_shard(node_id, i, &zero_imp).await {
+                Ok((bytes, _)) => {
+                    let expected_hash = manifest
+                        .shards
+                        .get(i)
+                        .map(|s| s.blake3_hash.as_str())
+                        .unwrap_or("");
+                    let (ok, _) = verify_shard(&bytes, expected_hash);
+                    if ok {
+                        Ok(bytes)
+                    } else {
+                        Err("CORRUPT_BLAKE3_MISMATCH")
+                    }
+                }
+                Err(_) => Err("NODE_OFFLINE"),
+            };
+
+        match shard_outcome {
+            Ok(bytes) => {
+                surviving_data_shards += 1;
+                let valid_slice = &bytes[..bytes.len().min(expected_len)];
+                degraded_raw_bytes.extend_from_slice(valid_slice);
+                if valid_slice.len() < expected_len {
+                    degraded_raw_bytes.resize(degraded_raw_bytes.len() + (expected_len - valid_slice.len()), 0);
+                }
+
+                if expected_len > 0 {
+                    degraded_hex_preview.push_str(&format!("[D{} · N{:02} · OK]\n", i, node_id));
+                    degraded_hex_preview.push_str(&format_hex_preview(valid_slice, 32));
+                    degraded_hex_preview.push_str("\n\n");
+                }
+
+                if start_byte < 2048 {
+                    let preview_end = end_byte.min(2048) - start_byte;
+                    let preview_slice = &valid_slice[..valid_slice.len().min(preview_end)];
+                    degraded_text_preview.push_str(&render_text_preview(preview_slice, is_text));
+                }
+            }
+            Err(reason) => {
+                missing_bytes += expected_len;
+                degraded_raw_bytes.resize(degraded_raw_bytes.len() + expected_len, 0u8);
+                lost_byte_ranges.push(LostByteRange {
+                    shard_id: i,
+                    node_id,
+                    start_byte,
+                    end_byte,
+                    reason: reason.to_string(),
+                });
+
+                if expected_len > 0 {
+                    let status_tag = if reason == "CORRUPT_BLAKE3_MISMATCH" {
+                        "CORRUPT"
+                    } else {
+                        "LOST"
+                    };
+                    let zeros = vec![0u8; expected_len.min(32)];
+                    degraded_hex_preview.push_str(&format!("[D{} · N{:02} · {}]\n", i, node_id, status_tag));
+                    degraded_hex_preview.push_str(&format_hex_preview(&zeros, 32));
+                    degraded_hex_preview.push_str("\n\n");
+                }
+
+                let marker = if reason == "CORRUPT_BLAKE3_MISMATCH" {
+                    format!(
+                        "\n[██ SHARD D{} CORRUPTED — NODE {:02} BLAKE3 MISMATCH ({} bytes) ██]\n",
+                        i, node_id, expected_len
+                    )
+                } else {
+                    format!(
+                        "\n[██ SHARD D{} LOST — NODE {:02} OFFLINE ({} bytes) ██]\n",
+                        i, node_id, expected_len
+                    )
+                };
+                degraded_text_preview.push_str(&marker);
+            }
+        }
+    }
+
+    for i in DATA_SHARDS..TOTAL_SHARDS {
+        let node_id = i + 1;
+        if let Ok((bytes, _)) = mesh.read_shard(node_id, i, &zero_imp).await {
+            if let Some(meta) = manifest.shards.get(i) {
+                let (ok, _) = verify_shard(&bytes, &meta.blake3_hash);
+                if ok {
+                    surviving_parity_shards += 1;
+                }
+            }
+        }
+    }
+
+    let degraded_blake3 = hash_bytes(&degraded_raw_bytes);
+    let degraded_hash_matched = degraded_blake3 == manifest.original_blake3;
+    let degraded_hex_preview = degraded_hex_preview.trim_end().to_string();
+    let missing_pct = if manifest.original_size > 0 {
+        (missing_bytes as f64 / manifest.original_size as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let (reconstructed_available, reconstructed_size, reconstructed_text_preview, reconstructed_hex_preview) =
+        match &reconstructed_bytes {
+            Some(bytes) => (
+                true,
+                Some(bytes.len()),
+                Some(render_text_preview(bytes, is_text)),
+                Some(format_sharded_hex_from_bytes(bytes, shard_len, "RESTORED")),
+            ),
+            None => (false, None, None, None),
+        };
+
+    Ok(Json(FileStagesResponse {
+        filename: manifest.filename,
+        is_text,
+        original_size: manifest.original_size,
+        original_blake3: manifest.original_blake3,
+        original_text_preview,
+        original_hex_preview,
+        surviving_data_shards,
+        surviving_parity_shards,
+        missing_bytes,
+        missing_pct,
+        degraded_blake3,
+        degraded_hash_matched,
+        degraded_text_preview,
+        degraded_hex_preview,
+        lost_byte_ranges,
+        reconstructed_available,
+        reconstructed_size,
+        reconstructed_blake3,
+        reconstructed_text_preview,
+        reconstructed_hex_preview,
+        matched,
+    }))
+}
+
 async fn handle_node_health(
     Path(id): Path<usize>,
     State(app): State<AppState>,
-) -> Result<Json<shared::NodeInfo>, (StatusCode, String)> {
+) -> Result<Json<shared::NodeInfo>, ApiError> {
     let node = app
         .inner
         .read()
@@ -386,14 +793,14 @@ async fn handle_node_health(
         .mesh
         .get_node(id)
         .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(node))
 }
 
 async fn handle_node_revive(
     Path(id): Path<usize>,
     State(app): State<AppState>,
-) -> Result<Json<ReviveResponse>, (StatusCode, String)> {
+) -> Result<Json<ReviveResponse>, ApiError> {
     let active = app
         .inner
         .read()
@@ -401,7 +808,7 @@ async fn handle_node_revive(
         .mesh
         .revive_node(id)
         .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))?;
 
     app.broadcast(TelemetryEvent::NodeStatusChanged {
         node_id: id,
@@ -477,39 +884,43 @@ async fn handle_chaos_kill(
 async fn handle_node_inspect(
     Path(node_id): Path<usize>,
     State(app): State<AppState>,
-) -> Result<Json<NodeInspectResponse>, (StatusCode, String)> {
+) -> Result<Json<NodeInspectResponse>, ApiError> {
     let mesh = app.inner.read().await.mesh.clone();
     let res = mesh
         .inspect_node(node_id)
         .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(res))
 }
 
 async fn handle_chaos_corrupt(
     State(app): State<AppState>,
     Json(payload): Json<CorruptRequest>,
-) -> Result<Json<CorruptResponse>, (StatusCode, String)> {
+) -> Result<Json<CorruptResponse>, ApiError> {
     let node_id = payload.node_id.clamp(1, TOTAL_NODES);
     let shard_id = node_id - 1;
 
     let mesh = app.inner.read().await.mesh.clone();
     mesh.corrupt_node_shard(node_id, shard_id)
         .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+        .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e))?;
 
     mesh.mark_node_degraded(node_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Mark shard as corrupt in manifest
-    {
+    // Mark shard as corrupt in manifest and persist
+    let (data_dir, updated_manifest) = {
         let mut state = app.inner.write().await;
         if let Some(manifest) = &mut state.manifest {
             if shard_id < manifest.shards.len() {
                 manifest.shards[shard_id].is_corrupt = true;
             }
         }
+        (state.data_dir.clone(), state.manifest.clone())
+    };
+    if let Some(ref m) = updated_manifest {
+        let _ = save_vault_manifest(&data_dir, m).await;
     }
 
     app.broadcast(TelemetryEvent::NodeStatusChanged {
@@ -538,7 +949,7 @@ async fn handle_chaos_corrupt(
 
 async fn handle_chaos_roulette(
     State(app): State<AppState>,
-) -> Result<Json<RouletteResponse>, (StatusCode, String)> {
+) -> Result<Json<RouletteResponse>, ApiError> {
     let mesh = app.inner.read().await.mesh.clone();
 
     // 1. Kill 3 random online nodes
@@ -563,13 +974,17 @@ async fn handle_chaos_roulette(
             let _ = mesh.mark_node_degraded(nid).await;
             corrupted_node_id = Some(nid);
 
-            {
+            let (data_dir, updated_manifest) = {
                 let mut state = app.inner.write().await;
                 if let Some(manifest) = &mut state.manifest {
                     if sid < manifest.shards.len() {
                         manifest.shards[sid].is_corrupt = true;
                     }
                 }
+                (state.data_dir.clone(), state.manifest.clone())
+            };
+            if let Some(ref m) = updated_manifest {
+                let _ = save_vault_manifest(&data_dir, m).await;
             }
 
             app.broadcast(TelemetryEvent::NodeStatusChanged {
@@ -648,16 +1063,16 @@ async fn handle_chaos_network(
 
 async fn handle_reconstruct(
     State(app): State<AppState>,
-) -> Result<Json<ReconstructResponse>, (StatusCode, String)> {
+) -> Result<Json<ReconstructResponse>, ApiError> {
     let start = Instant::now();
 
-    let (manifest, impairment) = {
+    let (data_dir, manifest, impairment) = {
         let state = app.inner.read().await;
         let manifest = state
             .manifest
             .clone()
-            .ok_or((StatusCode::BAD_REQUEST, "No file uploaded yet".to_string()))?;
-        (manifest, state.impairment.clone())
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "No file uploaded yet"))?;
+        (state.data_dir.clone(), manifest, state.impairment.clone())
     };
 
     let mut collected_shards: Vec<Option<Vec<u8>>> = vec![None; TOTAL_SHARDS];
@@ -714,7 +1129,7 @@ async fn handle_reconstruct(
 
     let surviving_count = surviving_shard_ids.len();
     if surviving_count < DATA_SHARDS {
-        return Err((
+        return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!(
                 "Insufficient redundancy: only {} shards survived Blake3 verification (minimum {} required)",
@@ -729,7 +1144,7 @@ async fn handle_reconstruct(
 
     let recovered_bytes = reconstruct_and_regenerate(&mut collected_shards, manifest.original_size)
         .map_err(|e| {
-            (
+            ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("RS(8,4) reconstruction failed: {}", e),
             )
@@ -779,6 +1194,10 @@ async fn handle_reconstruct(
         ),
     });
 
+    if matched {
+        let _ = save_vault_bytes(&data_dir, "reconstructed.bin", &recovered_bytes).await;
+    }
+
     {
         let mut state = app.inner.write().await;
         state.reconstructed_bytes = Some(recovered_bytes);
@@ -803,16 +1222,21 @@ async fn handle_reconstruct(
 
 async fn handle_heal(
     State(app): State<AppState>,
-) -> Result<Json<HealResponse>, (StatusCode, String)> {
+) -> Result<Json<HealResponse>, ApiError> {
     let start = Instant::now();
 
-    let (manifest, impairment, cached_shards) = {
+    let (data_dir, manifest, impairment, cached_shards) = {
         let state = app.inner.read().await;
         let manifest = state
             .manifest
             .clone()
-            .ok_or((StatusCode::BAD_REQUEST, "No file uploaded yet".to_string()))?;
-        (manifest, state.impairment.clone(), state.cached_shards.clone())
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "No file uploaded yet"))?;
+        (
+            state.data_dir.clone(),
+            manifest,
+            state.impairment.clone(),
+            state.cached_shards.clone(),
+        )
     };
 
     let mut working_shards = cached_shards;
@@ -857,8 +1281,8 @@ async fn handle_heal(
 
     // 2. Ensure all 12 shards are fully populated using reconstruct_and_regenerate
     let _ = reconstruct_and_regenerate(&mut working_shards, manifest.original_size).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        ApiError::new(
+            StatusCode::CONFLICT,
             format!("Self-healing codec regeneration failed: {}", e),
         )
     })?;
@@ -867,7 +1291,7 @@ async fn handle_heal(
     for shard_id in &regenerated_shards {
         let node_id = shard_id + 1;
         let shard_data = working_shards[*shard_id].as_ref().ok_or_else(|| {
-            (
+            ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Shard {} missing after regeneration", shard_id),
             )
@@ -880,7 +1304,7 @@ async fn handle_heal(
             .write_shard(node_id, *shard_id, shard_data, &impairment)
             .await
             .map_err(|e| {
-                (
+                ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed writing regenerated shard {} to node {}: {}", shard_id, node_id, e),
                 )
@@ -927,7 +1351,7 @@ async fn handle_heal(
         ),
     });
 
-    {
+    let updated_manifest = {
         let mut state = app.inner.write().await;
         state.last_healing_ms = healing_ms;
         state.cached_shards = working_shards;
@@ -938,6 +1362,10 @@ async fn handle_heal(
                 }
             }
         }
+        state.manifest.clone()
+    };
+    if let Some(ref m) = updated_manifest {
+        let _ = save_vault_manifest(&data_dir, m).await;
     }
 
     Ok(Json(HealResponse {
@@ -979,11 +1407,11 @@ async fn handle_download(State(app): State<AppState>) -> Response {
             ];
             (StatusCode::OK, headers, bytes.clone()).into_response()
         }
-        _ => (
+        _ => ApiError::new(
             StatusCode::NOT_FOUND,
             "No verified reconstructed file available for download",
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -1005,16 +1433,19 @@ async fn handle_benchmarks_export(State(app): State<AppState>) -> Response {
 }
 
 async fn handle_system_reset(State(app): State<AppState>) -> Json<GenericMessageResponse> {
-    {
+    let data_dir = {
         let mut state = app.inner.write().await;
         let _ = state.mesh.wipe_all_storage().await;
         state.manifest = None;
+        state.original_bytes = None;
         state.impairment = NetworkImpairment::default();
         state.reconstructed_bytes = None;
         state.reconstructed_blake3 = None;
         state.integrity_verified = None;
         state.cached_shards = vec![None; TOTAL_SHARDS];
-    }
+        state.data_dir.clone()
+    };
+    wipe_vault(&data_dir).await;
 
     app.broadcast(TelemetryEvent::SystemReset);
     app.broadcast(TelemetryEvent::Log {
