@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: project-nighthawk
+    runtime: docker
+    plan: free
+    envVars:
+      - key: NIGHTHAWK_DATA_DIR
+        value: /app/data
+      - key: NIGHTHAWK_UI_DIST
+        value: /app/war-room-ui/dist

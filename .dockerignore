@@ -1,0 +1,8 @@
+target/
+war-room-ui/node_modules/
+war-room-ui/dist/
+data/
+bin/
+.git/
+*.exe
+*.dll
