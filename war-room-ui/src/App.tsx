@@ -67,6 +67,12 @@ const RevealWords: React.FC<{ text: string; className?: string; as?: 'h2' | 'h3'
 };
 
 export const App: React.FC = () => {
+  const [route, setRoute] = useState<'landing' | 'war-room'>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/war-room')) {
+      return 'war-room';
+    }
+    return 'landing';
+  });
   const [state, setState] = useState<SystemSnapshot | null>(null);
   const [selectedNode, setSelectedNode] = useState<NodeInfo | null>(null);
   const [logs, setLogs] = useState<ChaosLogItem[]>([]);
@@ -247,6 +253,30 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
+    const onPopState = () => {
+      setRoute(window.location.pathname.startsWith('/war-room') ? 'war-room' : 'landing');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateTo = (target: 'landing' | 'war-room', hash?: string) => {
+    const nextPath = target === 'war-room' ? '/war-room' : '/';
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath + (hash || ''));
+    }
+    setRoute(target);
+    playNavWhoosh();
+    if (hash && target === 'landing') {
+      setTimeout(() => {
+        document.querySelector(hash)?.scrollIntoView({ behavior: 'smooth' });
+      }, 60);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  useEffect(() => {
     if (!state) return;
 
     const observer = new IntersectionObserver(
@@ -257,11 +287,11 @@ export const App: React.FC = () => {
           }
         });
       },
-      { threshold: 0.14 }
+      { threshold: 0.08 }
     );
     document.querySelectorAll('.reveal-on-scroll').forEach((el) => observer.observe(el));
 
-    const chapterIds = ['flight-story', 'topology-lab', 'architecture', 'benchmarks'];
+    const chapterIds = ['flight-story', 'architecture', 'benchmarks'];
     const onScroll = () => {
       const mid = window.scrollY + window.innerHeight * 0.42;
       let active = chapterIds[0];
@@ -310,7 +340,7 @@ export const App: React.FC = () => {
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('pointerdown', startAmbient);
     };
-  }, [Boolean(state)]);
+  }, [Boolean(state), route]);
 
   useEffect(() => {
     ensureAmbientBed(sfxEnabled, weatherEnabled);
@@ -633,6 +663,7 @@ export const App: React.FC = () => {
 
       {/* Fixed Top Navigation */}
       <EditorialNav
+        currentRoute={route}
         weatherEnabled={weatherEnabled}
         sfxEnabled={sfxEnabled}
         onToggleWeather={() => {
@@ -650,14 +681,16 @@ export const App: React.FC = () => {
         }}
         onCinematicDive={() => {
           setSwoopTrigger((k) => k + 1);
-          document.getElementById('topology-lab')?.scrollIntoView({ behavior: 'smooth' });
-          playNavWhoosh();
-          showToast('Diving into the 12-Node Topology War-Room.', '#4D8FB8');
+          navigateTo('war-room');
+          showToast('Diving into the dedicated 12-Node Topology War-Room.', '#4D8FB8');
         }}
+        onNavigate={navigateTo}
       />
 
       {/* MAIN CONTENT LAYER */}
       <main className="content-layer">
+        {route === 'landing' && (
+          <>
         {/* SECTION 1: HERO */}
         <section
           id="hero"
@@ -691,14 +724,14 @@ export const App: React.FC = () => {
               </p>
 
               <div className="load-stagger stagger-4 flex flex-wrap items-center gap-3 pt-2">
-                <a
-                  href="#topology-lab"
-                  onClick={() => playNavWhoosh()}
+                <button
+                  type="button"
+                  onClick={() => navigateTo('war-room')}
                   className="px-6 py-3 rounded-full bg-[#1A1A1A] text-[#FAF7F2] text-sm font-medium hover:bg-[#2D2D2D] transition-all flex items-center gap-2 shadow-sm"
                 >
-                  <span>Trigger Chaos Simulation</span>
+                  <span>Open Live War-Room</span>
                   <ArrowDownRight className="w-4 h-4" />
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -855,27 +888,59 @@ export const App: React.FC = () => {
             </div>
           </div>
         </section>
+          </>
+        )}
 
-        {/* SECTION 3: INTERACTIVE 3D TOPOLOGY WAR-ROOM */}
+        {/* DEDICATED WAR-ROOM PAGE (/war-room) */}
+        {route === 'war-room' && (
         <section
           id="topology-lab"
-          className="py-24 sm:py-32 px-5 sm:px-8 bg-[#FAF7F2]/80 border-y border-[#E8E4DC]"
+          className="min-h-screen pt-24 pb-16 px-5 sm:px-8 bg-[#FAF7F2]/85"
         >
           <div className="max-w-7xl mx-auto">
-            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-12 reveal-on-scroll">
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-8 reveal-on-scroll is-visible">
               <div>
-                <span className="text-xs font-mono-tech uppercase tracking-widest text-[#C8907A]">
-                  02 / Live 3D Topology War-Room
-                </span>
-                <RevealWords
-                  text="Break the mesh. Watch it heal."
-                  className="font-serif-editorial text-4xl sm:text-6xl text-[#1A1A1A] mt-2"
-                />
+                <div className="inline-flex items-center gap-2 text-xs font-mono-tech uppercase tracking-widest text-[#C8907A]">
+                  <span>NIGHTHAWK OPERATIONS CONSOLE &middot; /war-room</span>
+                </div>
+                <h1 className="font-serif-editorial text-3xl sm:text-5xl text-[#1A1A1A] mt-2">
+                  Live 12-Node Mesh War-Room
+                </h1>
               </div>
-              <p className="text-sm text-[#6B6B6B] max-w-md">
-                Interact with the 12-node ring floating in the 3D scene. Upload real images, videos,
-                or binary files, trigger Chaos Roulette, and inspect live disk hex dumps.
-              </p>
+              <div className="flex flex-wrap items-center gap-3">
+                <div
+                  className="px-3.5 py-1.5 rounded-full text-xs font-mono-tech border"
+                  style={{
+                    backgroundColor:
+                      state.active_nodes === 12
+                        ? '#EAF2EA'
+                        : state.active_nodes >= 8
+                        ? '#FBF2E8'
+                        : '#FAEAEA',
+                    borderColor:
+                      state.active_nodes === 12
+                        ? '#B4CDB6'
+                        : state.active_nodes >= 8
+                        ? '#E8C89A'
+                        : '#E8AAAC',
+                    color:
+                      state.active_nodes === 12
+                        ? '#7A9E7E'
+                        : state.active_nodes >= 8
+                        ? '#C8853A'
+                        : '#B5363A',
+                  }}
+                >
+                  {state.active_nodes}/12 Nodes Online
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('landing')}
+                  className="px-4 py-1.5 rounded-full bg-[#FFFFFF] border border-[#D4D0CA] hover:border-[#7BAFD4] text-xs font-medium text-[#1A1A1A] transition-all"
+                >
+                  &larr; Back to Overview
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -1125,7 +1190,10 @@ export const App: React.FC = () => {
             </div>
           </div>
         </section>
+        )}
 
+        {route === 'landing' && (
+          <>
         {/* SECTION 4: FROZEN ARCHITECTURE & ENGINEERING SPECS */}
         <section id="architecture" className="py-24 sm:py-32 px-5 sm:px-8 max-w-7xl mx-auto">
           <div className="max-w-3xl mb-14 reveal-on-scroll">
@@ -1205,6 +1273,8 @@ export const App: React.FC = () => {
             <span className="font-mono-tech">RS(8,4) &middot; Blake3 &middot; 12-Node Topology</span>
           </div>
         </footer>
+          </>
+        )}
       </main>
     </div>
   );
